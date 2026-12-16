@@ -1,0 +1,26 @@
+name: daily
+on:
+  schedule:
+    - cron: '47 9 * * 1-5'   # 台北 17:47
+    - cron: '17 13 * * 1-5'  # 台北 21:17，補抓
+  workflow_dispatch:
+permissions: { contents: write, pages: write, id-token: write }
+concurrency: { group: daily }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: { name: github-pages, url: '${{ steps.p.outputs.page_url }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node scripts/fetch.mjs
+      - run: |
+          git config user.name bot && git config user.email bot@users.noreply.github.com
+          git add hist && (git diff --cached --quiet || (git commit -qm "update prices" && git push))
+      - run: node scripts/build.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: public }
+      - id: p
+        uses: actions/deploy-pages@v4
