@@ -7,10 +7,12 @@ export const CFG = {
 export const RULE = {
   A: { target: 0.20, hold: 20, chase: 0.03 }, B: { target: 0.20, hold: 20, chase: 0.03 }, C: { target: 0.20, hold: 20, chase: 0.03 },
   D: { target: null, hold: 40, chase: 0.05, surge: 0.07, wait: 5, maxStop: 0.15 },
+  E: { target: null, hold: 10, chase: 0.05, maxStop: 0.15 }, F: { target: null, hold: 10, chase: 0.05, maxStop: 0.15 },
+  base10: { target: null, hold: 10, chase: 0.05, maxStop: 0.15 },
   base: { target: 0.20, hold: 20, chase: 0.03 }, baseD: { target: null, hold: 40, chase: 0.05 },
 };
 export const FROZEN = '2026-12-17'; // 規則定案日：這天起的訊號另外統計，當作沒看過的新資料
-const NAMES = { D: '暴漲守穩', A: '爆量突破', B: '洗盤回測', C: '假跌破收回' };
+const NAMES = { E: '續噴型', F: '埋伏型', D: '暴漲守穩', A: '爆量突破', B: '洗盤回測', C: '假跌破收回' };
 export { NAMES };
 
 // 還原：除權息日或異常跳空(減資、分割)以「當日開盤/前日收盤」近似調整先前價格
@@ -79,6 +81,51 @@ export function signals(b, I, i) {
   return out;
 }
 
+// ---- 同伴：過去 60 天「扣掉大盤後」走勢最像的 8 檔 ----
+export function context(stocks, adj, ind, industry = {}) {
+  const days = [...new Set(stocks.flatMap(s => s.bars.map(q => q.d)))].sort(), T = days.length, N = stocks.length, at = new Map(days.map((d, i) => [d, i]));
+  const C = new Float64Array(T * N).fill(NaN), r = new Float32Array(T * N).fill(NaN), liq = new Uint8Array(T * N), idx = stocks.map(() => new Int32Array(T).fill(-1));
+  stocks.forEach((s, j) => { const b = adj[j], I = ind[j];
+    b.forEach((q, i) => { const t = at.get(q.d); C[t * N + j] = q.c; idx[j][t] = i; if (i) r[t * N + j] = q.c / b[i - 1].c - 1; if (I.t20[i] >= CFG.minTurnover && q.c >= CFG.minPrice) liq[t * N + j] = 1; });
+    for (let t = 1, gap = 0; t < T; t++) { if (Number.isNaN(C[t * N + j])) { if (++gap <= 3) C[t * N + j] = C[(t - 1) * N + j]; } else gap = 0; } });
+  const ar = new Float32Array(T * N), m5 = new Float64Array(T);
+  for (let t = 0; t < T; t++) { let a = 0, n = 0, a5 = 0, n5 = 0;
+    for (let j = 0; j < N; j++) if (liq[t * N + j]) { const x = r[t * N + j]; if (x === x) { a += x; n++; } if (t >= 5) { const y = C[t * N + j] / C[(t - 5) * N + j] - 1; if (y === y) { a5 += y; n5++; } } }
+    a = n ? a / n : 0; m5[t] = n5 ? a5 / n5 : 0;
+    for (let j = 0; j < N; j++) { const x = r[t * N + j]; ar[t * N + j] = x === x ? Math.max(-.1, Math.min(.1, x - a)) : NaN; } }
+  const norm = (j, t) => { const z = new Float32Array(60); let n = 0, u = 0; for (let k = 0; k < 60; k++) { const x = ar[(t - 65 + k) * N + j]; if (x === x) { z[k] = x; n++; u += x; } } if (n < 50) return null; u /= 60; let v = 0; for (let k = 0; k < 60; k++) { z[k] -= u; v += z[k] * z[k]; } v = Math.sqrt(v) || 1; for (let k = 0; k < 60; k++) z[k] /= v; return z; };
+  let ct = -1, cz = null;
+  return { days, at, peers(j, d) {
+    const t = at.get(d); if (t < 66) return null;
+    if (ct !== t) { cz = []; for (let k = 0; k < N; k++) if (liq[t * N + k]) { const z = norm(k, t); if (z) cz.push([k, z]); } ct = t; }
+    const me = cz.find(x => x[0] === j)?.[1]; if (!me) return null;
+    const a = []; for (const [k, z] of cz) { if (k === j) continue; let c = 0; for (let u = 0; u < 60; u++) c += me[u] * z[u]; a.push([c, k]); }
+    a.sort((x, y) => y[0] - x[0]); const top = a.slice(0, 8), g5 = k => C[t * N + k] / C[(t - 5) * N + k] - 1;
+    const ls = top.map(([, k]) => ({ k, g: g5(k) })).filter(x => x.g === x.g), my = industry[stocks[j].code];
+    return { corr: top.reduce((p, x) => p + x[0], 0) / 8, lead: ls.reduce((p, x) => p + x.g, 0) / (ls.length || 1) - m5[t],
+      same: my ? top.filter(([, k]) => industry[stocks[k].code] === my).length : null,
+      list: ls.sort((x, y) => y.g - x.g).map(x => [stocks[x.k].code, stocks[x.k].name, +x.g.toFixed(4)]) };
+  } };
+}
+
+// E 續噴型、F 埋伏型。getPeers 只在價量條件都符合時才呼叫
+export function peerSignals(b, I, i, getPeers) {
+  if (i < 66) return [];
+  const t = b[i], v0 = I.v20[i - 1]; if (!v0 || I.t20[i] < CFG.minTurnover || t.c < CFG.minPrice) return [];
+  const g = k => t.c / b[i - k].c - 1, pct = x => (x * 100).toFixed(1) + '%', vr = t.v / v0, r1 = g(1), r5 = g(5), r20 = g(20), r60 = g(60);
+  let lu = 0; for (let u = i - 9; u <= i; u++) if (b[u].c / b[u - 1].c - 1 >= .095) lu++;
+  const E = r20 >= .3 && lu >= 1 && vr < .8, F = Math.abs(r5) <= .05 && Math.abs(r20) <= .10 && lu === 0 && Math.abs(r1) <= .04 && r60 >= .3;
+  if (!E && !F) return [];
+  const p = getPeers(), ok = p && p.corr >= .35, out = [];
+  const say = () => `走勢最像的 8 檔近 5 天平均${p.lead >= 0 ? '領先' : '落後'}大盤 ${pct(Math.abs(p.lead))}`;
+  const grp = ok && p.lead >= .03 && (p.same ?? 0) >= 2; // 族群同步：同伴領先大盤 3% 且至少 2 檔同產業
+  if (E) out.push({ s: 'E', grp, stop: t.c * (1 - RULE.E.maxStop), vr, lead: ok ? p.lead : null, peers: ok ? p.list : null, same: p?.same ?? null,
+    why: [`近 20 天已漲 ${pct(r20)}，近 10 天有 ${lu} 次漲停`, `今天量縮到均量的 ${Math.round(vr * 100)}%`, grp ? say() + '，族群同步' : ok ? say() + '，不算族群行情' : '沒有走勢夠像的同伴，看不出是不是族群行情'] });
+  if (F && grp) out.push({ s: 'F', grp, stop: t.c * (1 - RULE.F.maxStop), vr, lead: p.lead, peers: p.list, same: p.same,
+    why: [`近 60 天漲過 ${pct(r60)}，近 20 天只動 ${pct(Math.abs(r20))}`, say()] });
+  return out;
+}
+
 // 訊號隔日開盤進場；同日碰到停損與目標時，保守算停損。hit = 停損前、20 個交易日內曾漲到 20%
 export function simulate(b, i, stop, R = RULE.A) {
   const e = b[i + 1]; if (!e) return null;
@@ -111,16 +158,32 @@ export function summarize(tr) {
     hold: avg(tr.map(x => x.hold)), months: Object.keys(m).sort().map(k => [k, avg(m[k]), m[k].length]) };
 }
 
-export function run(stocks) {
-  const K = ['D', 'A', 'B', 'C'], tr = { D: [], A: [], B: [], C: [], base: [], baseD: [] }, skipped = { D: 0, A: 0, B: 0, C: 0 };
-  const fw = { D: [], A: [], B: [], C: [], base: [], baseD: [] }, picks = [], last = {};
+export function run(stocks, industry = {}) {
+  stocks = stocks.filter(s => s.bars.length);
+  const K = ['E', 'F', 'D', 'A', 'B', 'C'], ALL = [...K, 'EG', 'base', 'baseD', 'base10'], empty = () => Object.fromEntries(ALL.map(k => [k, []]));
+  const tr = empty(), fw = empty(), skipped = Object.fromEntries(ALL.map(k => [k, 0])), picks = [], last = {};
+  const adj = stocks.map(s => adjust(s.bars)), ind = adj.map(indicators), today = new Map();
   const add = (k, t, sd) => { if (!t.open && t.full) tr[k].push(t); if (sd >= FROZEN) fw[k].push(t); };
   const cal = new Set(); for (const s of stocks) for (const q of s.bars.slice(-80)) cal.add(q.d);
   const lastDate = [...cal].sort().at(-1) || '';
   let above = 0, tot = 0;
-  for (const s of stocks) {
-    const n = s.bars.length; if (!n) continue;
-    const b = adjust(s.bars), I = indicators(b);
+  // E、F 要和同一天的其他股票比較，所以按日期走
+  const ctx = context(stocks, adj, ind, industry), pos = new Int32Array(stocks.length), bz = { E: new Map(), EG: new Map(), F: new Map() };
+  for (const d of ctx.days) stocks.forEach((s, j) => {
+    const b = adj[j]; while (pos[j] < b.length && b[pos[j]].d < d) pos[j]++;
+    const i = pos[j]; if (b[i]?.d !== d) return;
+    for (const g of peerSignals(b, ind[j], i, () => ctx.peers(j, d))) {
+      if (d === lastDate && i === b.length - 1) { (today.get(j) ?? today.set(j, []).get(j)).push(g); continue; }
+      for (const k of g.s === 'E' && g.grp ? ['E', 'EG'] : [g.s]) {
+        if (i < (bz[k].get(j) ?? -1)) continue;
+        const t = simulate(b, i, g.stop, RULE[g.s]); if (!t) continue;
+        if (t.skip) { skipped[k]++; continue; }
+        add(k, t, d); bz[k].set(j, t.exit);
+      }
+    }
+  });
+  for (const [j, s] of stocks.entries()) {
+    const n = s.bars.length, b = adj[j], I = ind[j];
     last[s.code] = [s.name, s.bars.at(-1).c, s.bars.at(-1).d];
     if (I.ma20[n - 1] && b[n - 1].d === lastDate) { tot++; if (b[n - 1].c > I.ma20[n - 1]) above++; }
     const busy = { D: -1, A: -1, B: -1, C: -1 };
@@ -131,22 +194,22 @@ export function run(stocks) {
         if (t.skip) { skipped[g.s]++; continue; }
         add(g.s, t, b[i].d); busy[g.s] = t.exit;
       }
-      if (i % 7 === 0 && I.t20[i] >= CFG.minTurnover && b[i].c >= CFG.minPrice) for (const k of ['base', 'baseD']) {
-        const t = simulate(b, i, b[i].c * (1 - CFG.maxStop), RULE[k]); if (t && !t.skip) add(k, t, b[i].d);
+      if (i % 7 === 0 && I.t20[i] >= CFG.minTurnover && b[i].c >= CFG.minPrice) for (const k of ['base', 'baseD', 'base10']) {
+        const t = simulate(b, i, b[i].c * (1 - (RULE[k].maxStop ?? CFG.maxStop)), RULE[k]); if (t && !t.skip) add(k, t, b[i].d);
       }
     }
     if (b[n - 1].d !== lastDate) continue;
-    const sg = signals(b, I, n - 1); if (!sg.length) continue;
+    const sg = [...(today.get(j) || []), ...signals(b, I, n - 1)]; if (!sg.length) continue;
     const c = b[n - 1].c, warn = [];
     if (c >= b[n - 2].c * 1.095) warn.push('今天接近漲停，明天容易開高，超過追價上限就放棄');
     if (c > I.ma20[n - 1] * 1.12) warn.push('離月線已遠，短線過熱');
     if (I.ma60[n - 1] && c < I.ma60[n - 1]) warn.push('還在季線下方，上檔有套牢賣壓');
-    for (const g of sg) { const R = RULE[g.s]; picks.push({ code: s.code, name: s.name, mkt: s.mkt, s: g.s, close: c, chg: c / b[n - 2].c - 1, max: c * (1 + R.chase), stop: g.stop, target: R.target ? c * (1 + R.target) : null, hold: R.hold, run: g.run ?? null, vr: g.vr, to: I.t20[n - 1], why: g.why, warn,
+    for (const g of sg) { const R = RULE[g.s]; picks.push({ code: s.code, name: s.name, mkt: s.mkt, s: g.s, close: c, chg: c / b[n - 2].c - 1, max: c * (1 + R.chase), stop: g.stop, target: R.target ? c * (1 + R.target) : null, hold: R.hold, run: g.run ?? null, lead: g.lead ?? null, grp: !!g.grp, peers: g.peers ?? null, vr: g.vr, to: I.t20[n - 1], why: g.why, warn,
       bars: b.slice(-70).map((q, j) => { const z = n - Math.min(70, n) + j; return [q.d, +q.o.toFixed(2), +q.h.toFixed(2), +q.l.toFixed(2), +q.c.toFixed(2), Math.round(q.v / 1000), I.ma20[z] ? +I.ma20[z].toFixed(2) : null]; }) }); }
   }
   picks.sort((x, y) => K.indexOf(x.s) - K.indexOf(y.s));
   const stats = {}, forward = {}, mean = a => a.length ? a.reduce((p, q) => p + q, 0) / a.length : null;
-  for (const k of [...K, 'base', 'baseD']) {
+  for (const k of ALL) {
     stats[k] = { ...summarize(tr[k]), skipped: skipped[k] || 0 };
     const c = fw[k].filter(t => !t.open), o = fw[k].filter(t => t.open);
     forward[k] = { closed: c.length, open: o.length, win: c.length ? c.filter(t => t.r > 0).length / c.length : null, avg: mean(c.map(t => t.r)), openAvg: mean(o.map(t => t.r)) };

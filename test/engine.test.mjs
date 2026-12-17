@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
-import { adjust, simulate, signals, indicators, run, CFG, RULE } from '../scripts/engine.mjs';
+import { adjust, simulate, signals, indicators, run, context, peerSignals, CFG, RULE } from '../scripts/engine.mjs';
 const day = i => new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10);
 const flat = (n, c = 100) => Array.from({ length: n }, (_, i) => ({ d: day(i), o: c, h: c * 1.005, l: c * .995, c, v: 1e6 }));
 test('到達目標價：扣成本後約 19%', () => { const b = flat(40); b[5] = { ...b[5], h: 130, c: 125 }; const t = simulate(b, 0, 92); assert.ok(t.hit); assert.ok(Math.abs(t.r - (.2 - CFG.cost)) < 1e-9); });
@@ -19,3 +19,9 @@ test('暴漲守穩：只在滿 5 天那天觸發，且不偷看未來', () => { 
 test('暴漲守穩：盤中跌破暴漲日低點就不算', () => { const b = surge(); b[73].l = 50.7; assert.ok(!isD(b, 75)); });
 test('暴漲守穩：不停利，抱滿 40 天', () => { const b = surge(); for (let i = 80; i < 120; i++) b[i] = { ...b[i], o: 75, h: 76, l: 74, c: 75 }; const t = simulate(b, 75, 50.8, RULE.D); assert.equal(t.hold, 40); assert.ok(t.hit && t.r > .35); });
 test('定案日前的訊號不進入上線後統計', () => { const o = run([{ code: '1', name: 'x', mkt: 'TW', bars: surge() }]); assert.equal(o.forward.D.closed + o.forward.D.open, 0); assert.equal(o.stats.D.n, 1); });
+const mini = cut => { let z = 7; const R = () => (z = z * 16807 % 2147483647) / 2147483647 - .5, n = 100, f = Array.from({ length: n }, () => R() * .04);
+  return Array.from({ length: 24 }, (_, k) => { let c = 50; const bars = []; for (let i = 0; i < n; i++) { const o = c; c *= 1 + (k < 10 ? f[i] + R() * .006 : R() * .04) + (k < 10 && k > 0 && i > 90 ? .01 : 0); bars.push({ d: day(i), o, h: Math.max(o, c) * 1.002, l: Math.min(o, c) * .998, c, v: 2e6 }); } return { code: String(k), name: 's' + k, mkt: 'TW', bars: bars.slice(0, cut) }; }); };
+test('同伴：找得到同一群，且只用當天以前的資料', () => { const go = cut => { const S = mini(cut), a = S.map(s => adjust(s.bars)); return context(S, a, a.map(indicators), Object.fromEntries(S.map(s => [s.code, +s.code < 10 ? 'x' : 'y']))).peers(0, day(95)); };
+  const p = go(100); assert.ok(p.same >= 7 && p.lead > 0); assert.deepEqual(go(96), p); });
+test('續噴型：漲多、有漲停、量縮才觸發', () => { const b = flat(100, 50); let c = 50; for (let i = 85; i < 99; i++) { const o = c; c *= i === 95 ? 1.099 : 1.02; b[i] = { ...b[i], o, h: c, l: o, c }; } b[99] = { ...b[99], o: c, h: c * 1.01, l: c * .99, c, v: 5e5 };
+  const g = v => { b[99].v = v; return peerSignals(b, indicators(b), 99, () => null).map(x => x.s); }; assert.deepEqual(g(5e5), ['E']); assert.deepEqual(g(1e6), []); });

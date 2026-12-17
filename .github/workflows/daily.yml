@@ -26,5 +26,11 @@ jobs:
       - run: node scripts/build.mjs
       - uses: actions/upload-pages-artifact@v3
         with: { path: public }
+      - run: sleep 20
       - id: p
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - if: steps.p.outcome == 'failure'
+        run: sleep 90
+      - if: steps.p.outcome == 'failure'
         uses: actions/deploy-pages@v4

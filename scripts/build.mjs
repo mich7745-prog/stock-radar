@@ -10,7 +10,7 @@ for (const f of fs.readdirSync('hist').filter(f => f.endsWith('.csv')).sort()) {
   }
 }
 if (!m.size) { console.error('沒有任何歷史資料，保留原本的網站不更新'); process.exit(1); }
-const out = run([...m.values()]); out.markets = [...new Set([...m.values()].map(s => s.mkt))]; out.upTo = {}; for (const s of m.values()) { const d = s.bars.at(-1).d; if (d > (out.upTo[s.mkt] || '')) out.upTo[s.mkt] = d; }
+const out = run([...m.values()], fs.existsSync('ref/industry.json') ? JSON.parse(fs.readFileSync('ref/industry.json', 'utf8')) : {}); out.markets = [...new Set([...m.values()].map(s => s.mkt))]; out.upTo = {}; for (const s of m.values()) { const d = s.bars.at(-1).d; if (d > (out.upTo[s.mkt] || '')) out.upTo[s.mkt] = d; }
 out.generatedAt = new Date().toISOString();
 fs.writeFileSync('public/data.json', JSON.stringify(out));
 console.log(out.lastDate, out.markets.join('+'), '股票', out.universe, '訊號', out.picks.length, Object.fromEntries(Object.entries(out.stats).map(([k, s]) => [k, s.n && { n: s.n, hit: s.hit.toFixed(3), avg: s.avg.toFixed(4) }])));
